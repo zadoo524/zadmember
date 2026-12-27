@@ -21,7 +21,6 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 ALLOWED_USER_ID = int(os.environ.get("ALLOWED_USER_ID", "0"))
-
 SESSIONS_FILE = os.environ.get("SESSIONS_FILE", "sessions.json")
 
 
@@ -56,10 +55,10 @@ class TelegramControllerBot:
         self.is_banned = False
         self.ban_end_time = None
         self.user_account_ready = False
-        self.waiting_for = None  # 'phone' | 'code' | '2fa' | 'target' | 'source'
+        self.waiting_for = None
         self.phone_number = None
+        self._tasks = []
 
-    # ─── Utils ───
     def get_local_ip(self):
         try:
             return socket.gethostbyname(socket.gethostname())
@@ -68,9 +67,7 @@ class TelegramControllerBot:
 
     # ─── Login flow ───
     async def login_with_phone(self, phone):
-        """Returns: ('cached', me) | ('code', None) | (False, error_msg)"""
         sessions = load_sessions()
-
         if phone in sessions:
             self.user_client = TelegramClient(
                 StringSession(sessions[phone]), API_ID, API_HASH
@@ -80,7 +77,6 @@ class TelegramControllerBot:
                 me = await self.user_client.get_me()
                 self.user_account_ready = True
                 return "cached", me
-
         self.user_client = TelegramClient(StringSession(), API_ID, API_HASH)
         await self.user_client.connect()
         try:
@@ -119,6 +115,15 @@ class TelegramControllerBot:
         save_sessions(sessions)
         print(f"[✓] تم حفظ جلسة {self.phone_number}")
 
+    async def _close_user_client(self):
+        if self.user_client:
+            try:
+                await self.user_client.disconnect()
+            except Exception:
+                pass
+            self.user_client = None
+            self.user_account_ready = False
+
     # ─── Bot startup ───
     async def start_bot(self):
         self.bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
@@ -135,7 +140,6 @@ class TelegramControllerBot:
                 username = link.split('t.me/')[-1].split('/')[0].split('?')[0]
             else:
                 username = link.replace('@', '')
-
             entity = await self.user_client.get_entity(f'@{username}')
             try:
                 await self.user_client(GetParticipantRequest(
@@ -169,14 +173,15 @@ class TelegramControllerBot:
     async def add_members_fast(self):
         added, failed = 0, 0
         semaphore = asyncio.Semaphore(5)
-        tasks = [
+        self._tasks = [
             asyncio.create_task(self._add_single(uid, semaphore))
             for uid in self.active_users
         ]
-        total = len(tasks)
+        total = len(self._tasks)
         completed = 0
-
-        for coro in asyncio.as_completed(tasks):
+        for coro in asyncio.as_completed(self._tasks):
+            if self.is_processing is False:
+                break
             success, _, _ = await coro
             completed += 1
             if success:
@@ -191,6 +196,7 @@ class TelegramControllerBot:
                     )
                 except Exception:
                     pass
+        self._tasks = []
         return added, failed
 
     async def _add_single(self, user_id, semaphore):
@@ -207,8 +213,7 @@ class TelegramControllerBot:
                 self.ban_end_time = datetime.now() + timedelta(seconds=e.seconds)
                 try:
                     await self.bot_client.send_message(
-                        ALLOWED_USER_ID,
-                        f"⚠️ حظر {e.seconds}ث"
+                        ALLOWED_USER_ID, f"⚠️ حظر {e.seconds}ث"
                     )
                 except Exception:
                     pass
@@ -222,21 +227,44 @@ class TelegramControllerBot:
             except Exception as e:
                 return False, user_id, str(e)
 
+    # ─── STOP: يوقف كلش ───
+    async def full_stop(self):
+        self.is_processing = False
+        self.is_banned = False
+        self.ban_end_time = None
+        self.waiting_for = None
+        self.phone_number = None
+        # إلغاء كل الـ tasks الجارية
+        for task in self._tasks:
+            task.cancel()
+        self._tasks = []
+        # إغلاق الـ user client
+        await self._close_user_client()
+        self.target_entity = None
+        self.source_entity = None
+        self.active_users = []
+
     # ─── Commands ───
     async def handle_commands(self):
         @self.bot_client.on(events.NewMessage(pattern='/start'))
         async def start_cmd(event):
             if event.sender_id != ALLOWED_USER_ID:
                 return
-            buttons = [
+            sessions = load_sessions()
+            btns = [
                 [Button.text("➕ إضافة حساب")],
+                [Button.text("👥 جميع الحسابات")],
                 [Button.text("📱 حساب حالي")],
                 [Button.text("📊 الحالة")],
+                [Button.text("🛑 إيقاف الكل")],
+                [Button.text("🗑️ مسح الجلسات")],
             ]
+            if sessions:
+                btns.append([Button.text(f"💾 {len(sessions)} جلسة محفوظة")])
             await event.reply(
                 "👋 **مرحباً!**\n\n🖥️ IP: "
                 f"{self.get_local_ip()}\n\n📌 اختر:",
-                buttons=buttons
+                buttons=btns
             )
 
         @self.bot_client.on(events.NewMessage(pattern='/help'))
@@ -246,11 +274,13 @@ class TelegramControllerBot:
             await event.reply(
                 "📖 **الأوامر:**\n\n"
                 "/add_account - إضافة حساب\n"
+                "/accounts - جميع الحسابات\n"
                 "/use_account - حساب حالي\n"
                 "/set_target - مجموعة الهدف\n"
                 "/set_source - مجموعة المصدر\n"
                 "/start_adding - بدء الإضافة\n"
-                "/stop - إيقاف\n"
+                "/stop - إيقاف كلش\n"
+                "/clear_sessions - مسح الجلسات\n"
                 "/status - الحالة"
             )
 
@@ -305,7 +335,6 @@ class TelegramControllerBot:
                             self.waiting_for = 'code'
                             await event.reply(f"❌ {data}")
                     else:
-                        # maybe 2fa password typed early
                         self.waiting_for = None
                         ok, data = await self.complete_2fa(text)
                         if ok:
@@ -317,7 +346,7 @@ class TelegramControllerBot:
                         else:
                             self.waiting_for = 'code'
                             await event.reply(f"❌ {data}")
-                else:  # 2fa
+                else:
                     self.waiting_for = None
                     ok, data = await self.complete_2fa(text)
                     if ok:
@@ -362,17 +391,28 @@ class TelegramControllerBot:
                     await event.reply("❌ رابط غير صالح")
                 return
 
-            # --- Button / command fallbacks ---
+            # --- Buttons ---
             if text == "➕ إضافة حساب":
                 self.waiting_for = 'phone'
                 await event.reply("📱 أدخل رقم الهاتف (+201234567890):")
+
+            elif text == "👥 جميع الحسابات":
+                sessions = load_sessions()
+                if not sessions:
+                    await event.reply("❌ ما فيش جلسات محفوظة.")
+                    return
+                btns = []
+                for phone in sessions:
+                    btns.append([Button.text(f"📱 {phone}")])
+                btns.append([Button.text("↩️ رجوع")])
+                await event.reply("👥 **اختر حساب:**", buttons=btns)
+                self.waiting_for = 'pick_account'
 
             elif text == "📱 حساب حالي":
                 if self.user_account_ready:
                     me = await self.user_client.get_me()
                     await event.reply(
-                        f"✅ {me.first_name} (@{me.username})\n"
-                        f"🆔 `{me.id}`"
+                        f"✅ {me.first_name} (@{me.username})\n🆔 `{me.id}`"
                     )
                 else:
                     self.waiting_for = 'phone'
@@ -381,12 +421,65 @@ class TelegramControllerBot:
             elif text == "📊 الحالة":
                 await event.reply(self._status_text())
 
+            elif text == "🛑 إيقاف الكل":
+                await self.full_stop()
+                await event.reply("🛑 **تم إيقاف كلش.**\n"
+                                  "✅ كل العمليات متوقفة\n"
+                                  "✅ الحسابات مقفولة\n"
+                                  "✅ الحالة ممسوحة")
+
+            elif text == "🗑️ مسح الجلسات":
+                sessions = load_sessions()
+                if not sessions:
+                    await event.reply("❌ ما فيش جلسات.")
+                    return
+                save_sessions({})
+                await event.reply(f"🗑️ تم مسح {len(sessions)} جلسة.")
+
+            elif text == "↩️ رجوع":
+                self.waiting_for = None
+                await event.reply("↩️ تم الرجوع.")
+
+            # --- Pick account from list ---
+            elif self.waiting_for == 'pick_account' and text.startswith('📱 +'):
+                phone = text.replace('📱 ', '').strip()
+                self.waiting_for = None
+                if phone in load_sessions():
+                    result_type, data = await self.login_with_phone(phone)
+                    if result_type == "cached":
+                        me = data
+                        await event.reply(
+                            f"✅ **تم اختيار الحساب:**\n"
+                            f"👤 {me.first_name} (@{me.username})\n"
+                            f"🆔 `{me.id}`"
+                        )
+                    else:
+                        await event.reply(f"❌ {data}")
+                else:
+                    await event.reply("❌ الجلسة ما لقيتهاش.")
+
+        # ─── Commands ───
         @self.bot_client.on(events.NewMessage(pattern='/add_account'))
         async def add_cmd(event):
             if event.sender_id != ALLOWED_USER_ID:
                 return
             self.waiting_for = 'phone'
             await event.reply("📱 أدخل رقم الهاتف (+201234567890):")
+
+        @self.bot_client.on(events.NewMessage(pattern='/accounts'))
+        async def accounts_cmd(event):
+            if event.sender_id != ALLOWED_USER_ID:
+                return
+            sessions = load_sessions()
+            if not sessions:
+                await event.reply("❌ ما فيش جلسات محفوظة.")
+                return
+            btns = []
+            for phone in sessions:
+                btns.append([Button.text(f"📱 {phone}")])
+            btns.append([Button.text("↩️ رجوع")])
+            await event.reply("👥 **اختر حساب:**", buttons=btns)
+            self.waiting_for = 'pick_account'
 
         @self.bot_client.on(events.NewMessage(pattern='/use_account'))
         async def use_cmd(event):
@@ -432,13 +525,15 @@ class TelegramControllerBot:
                 await event.reply("❌ عيّن المجموعتين أولاً")
                 return
             if self.is_processing:
-                await event.reply("⚠️ عملية جارية")
+                await event.reply("⚠️ عملية جارية – /stop أولاً")
                 return
 
             self.is_processing = True
-            await event.reply(f"[+] المصدر: {self.source_entity.title}\n"
-                              f"🔹 الهدف: {self.target_entity.title}\n"
-                              "⏳ جاري جمع الأعضاء...")
+            await event.reply(
+                f"[+] المصدر: {self.source_entity.title}\n"
+                f"🔹 الهدف: {self.target_entity.title}\n"
+                "⏳ جاري جمع الأعضاء..."
+            )
             users = await self.collect_users()
             if not users:
                 await event.reply("❌ لا يوجد أعضاء")
@@ -460,8 +555,22 @@ class TelegramControllerBot:
         async def stop_cmd(event):
             if event.sender_id != ALLOWED_USER_ID:
                 return
-            self.is_processing = False
-            await event.reply("🛑 تم الإيقاف")
+            await self.full_stop()
+            await event.reply("🛑 **تم إيقاف كلش.**\n"
+                              "✅ كل العمليات متوقفة\n"
+                              "✅ الحسابات مقفولة\n"
+                              "✅ الحالة ممسوحة")
+
+        @self.bot_client.on(events.NewMessage(pattern='/clear_sessions'))
+        async def clear_sessions_cmd(event):
+            if event.sender_id != ALLOWED_USER_ID:
+                return
+            sessions = load_sessions()
+            if not sessions:
+                await event.reply("❌ ما فيش جلسات.")
+                return
+            save_sessions({})
+            await event.reply(f"🗑️ تم مسح {len(sessions)} جلسة.")
 
         @self.bot_client.on(events.NewMessage(pattern='/status'))
         async def status_cmd(event):
@@ -475,10 +584,12 @@ class TelegramControllerBot:
         ban = ""
         if self.is_banned and self.ban_end_time:
             ban = f"\n⏳ حظر حتى: {self.ban_end_time.strftime('%H:%M:%S')}"
+        sessions_count = len(load_sessions())
         return (
             f"📊 **الحالة**\n\n"
             f"🖥️ IP: {self.get_local_ip()}\n"
             f"👤 حساب: {'✅' if self.user_account_ready else '❌'}\n"
+            f"💾 جلسات محفوظة: {sessions_count}\n"
             f"🎯 هدف: {t}\n"
             f"📡 مصدر: {s}\n"
             f"👥 مجمّعين: {len(self.active_users)}\n"
@@ -486,7 +597,6 @@ class TelegramControllerBot:
             f"⛔ حظر: {'✅' if self.is_banned else '❌'}{ban}"
         )
 
-    # ─── Run ───
     async def run(self):
         print("=" * 50)
         print("🤖 Telegram Controller Bot")
